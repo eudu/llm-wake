@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -19,9 +20,12 @@ import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+# llm_wake.py imports plug.py from its own directory
+sys.path.insert(0, str(ROOT))
 SPEC = importlib.util.spec_from_file_location('llm_wake', ROOT / 'llm_wake.py')
 llm_wake = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(llm_wake)
+import plug  # noqa: E402
 
 # what LM Studio 0.4.24 streams when the model is unloaded under a running completion (seen 2026-11-24)
 UNLOADED = (b'event: error\ndata: {"error":{"message":"Model is unloaded."},"message":"Model is unloaded."}\n\n')
@@ -389,15 +393,15 @@ class Clock:
 class PlugTest(unittest.TestCase):
     def test_reads_power_and_cycles_with_a_digest_password(self):
         server, url = start_plug(self, watts=57.3, password='secret')
-        plug = llm_wake.Plug(url, password='secret')
-        self.assertEqual(plug.power(), 57.3)
-        plug.cycle(10)
+        device = plug.Plug(url, password='secret')
+        self.assertEqual(device.power(), 57.3)
+        device.cycle(10)
         self.assertEqual(server.state['sets'], [{'id': '0', 'on': 'false', 'toggle_after': '10'}])
 
     def test_a_wrong_password_is_an_error(self):
         _, url = start_plug(self, watts=57.3, password='secret')
         with self.assertRaises(OSError):
-            llm_wake.Plug(url, password='wrong').power()
+            plug.Plug(url, password='wrong').power()
 
 
 class WatchdogTest(unittest.TestCase):
@@ -406,7 +410,7 @@ class WatchdogTest(unittest.TestCase):
         self.clock = Clock()
         options = dict(hang_watts=20, hang_after=600, wake_cycle_after=120, min_interval=3600)
         options.update(kwargs)
-        return llm_wake.Watchdog(llm_wake.Plug(url), alive=lambda: alive, clock=self.clock, **options)
+        return plug.Watchdog(plug.Plug(url), alive=lambda: alive, clock=self.clock, **options)
 
     def test_a_hung_pc_is_power_cycled_once(self):
         dog = self.make(watts=95.0, alive=False)
@@ -442,7 +446,7 @@ class WatchdogTest(unittest.TestCase):
         alive = {'value': False}
         self.server, url = start_plug(self, watts=95.0)
         clock = Clock()
-        dog = llm_wake.Watchdog(llm_wake.Plug(url), alive=lambda: alive['value'], clock=clock, hang_watts=20,
+        dog = plug.Watchdog(plug.Plug(url), alive=lambda: alive['value'], clock=clock, hang_watts=20,
                                 hang_after=600, wake_cycle_after=120, min_interval=3600)
         dog.tick()
         clock.now += 500
@@ -470,7 +474,7 @@ class WatchdogTest(unittest.TestCase):
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             port = s.getsockname()[1]
-        dog = llm_wake.Watchdog(llm_wake.Plug(f'http://127.0.0.1:{port}', timeout=0.5), alive=lambda: False,
+        dog = plug.Watchdog(plug.Plug(f'http://127.0.0.1:{port}', timeout=0.5), alive=lambda: False,
                                 clock=Clock(), hang_watts=20, hang_after=0, wake_cycle_after=90, min_interval=3600)
         dog.tick()
         dog.tick()
@@ -485,7 +489,7 @@ class ProxyWithPlugTest(unittest.TestCase):
         plug_server, plug_url = start_plug(self, watts=1.6, on_cycle=lambda: threading.Timer(0.3, upstream.start).start())
         proxy = llm_wake.make_server(
             ('127.0.0.1', 0), f'http://127.0.0.1:{upstream.port}', wake=lambda: None, wake_timeout=5.0, poll=0.1,
-            plug=llm_wake.Plug(plug_url), wake_cycle_after=0.5,
+            plug=plug.Plug(plug_url), wake_cycle_after=0.5,
         )
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         self.addCleanup(proxy.server_close)

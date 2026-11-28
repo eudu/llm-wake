@@ -4,7 +4,7 @@ A Wake-on-LAN proxy for a local LLM server on a PC that is often off. Point your
 cron jobs) at the proxy instead of the PC: a request to the model wakes the PC, waits until the model server answers
 and goes through as if the PC had been on all along.
 
-One Python file, standard library only, no configuration file. Run it on an always-on machine in the same LAN as the
+One Python file (plus `plug.py` for the optional smart plug), standard library only, no configuration file. Run it on an always-on machine in the same LAN as the
 PC (a Raspberry Pi, a NAS, a small LXC container).
 
 ```text
@@ -48,7 +48,8 @@ Wake-on-LAN alone is not enough for an LLM server:
 
 ## Smart plug: power cycle a hung PC
 
-If the PC is powered through a [Shelly](https://www.shelly.com) Gen2+ plug, `--plug http://<plug-ip>` lets llm-wake
+This part lives in `plug.py`; keep it next to `llm_wake.py` (it is imported from the script's directory, so do not run
+Python with `-I` then). If the PC is powered through a [Shelly](https://www.shelly.com) Gen2+ plug, `--plug http://<plug-ip>` lets llm-wake
 restart it when it hangs or does not wake. Every minute it checks whether the PC answers (the model
 server, or `--alive-port`, e.g. 22, so a closed model app does not look like a hang) and reads the plug's power draw:
 
