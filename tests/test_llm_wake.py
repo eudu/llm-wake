@@ -29,6 +29,8 @@ import plug  # noqa: E402
 
 # what LM Studio 0.4.24 streams when the model is unloaded under a running completion (seen 2026-11-24)
 UNLOADED = (b'event: error\ndata: {"error":{"message":"Model is unloaded."},"message":"Model is unloaded."}\n\n')
+# what LM Studio 0.4.24 answers to a completion in the first second of its server after a boot (seen 2026-11-28)
+NO_MODELS = b'{"error":"No models loaded. Please load a model in the developer page or use the \'lms load\' command."}'
 MODELS = {'object': 'list', 'data': [{'id': 'qwen/qwen3.8-27b', 'object': 'model'}]}
 
 
@@ -41,6 +43,8 @@ class FakeLmStudio(BaseHTTPRequestHandler):
     fail_next = 0
     # the next POSTs get 200 and an SSE error event: LM Studio unloaded the model by TTL as the PC woke up
     unload_next = 0
+    # the next POSTs get 400 "No models loaded": LM Studio right after its server starts on a boot
+    no_models_next = 0
     # seconds of silence after the headers, like LM Studio while it processes a long prompt
     first_event_delay = 0.0
     posts = 0
@@ -66,6 +70,14 @@ class FakeLmStudio(BaseHTTPRequestHandler):
         if FakeLmStudio.fail_next > 0:
             FakeLmStudio.fail_next -= 1
             self.send_error(500, 'model is loading')
+            return
+        if FakeLmStudio.no_models_next > 0:
+            FakeLmStudio.no_models_next -= 1
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(NO_MODELS)))
+            self.end_headers()
+            self.wfile.write(NO_MODELS)
             return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -110,6 +122,7 @@ class ProxyTest(unittest.TestCase):
     def setUp(self):
         FakeLmStudio.fail_next = 0
         FakeLmStudio.unload_next = 0
+        FakeLmStudio.no_models_next = 0
         FakeLmStudio.first_event_delay = 0.0
         FakeLmStudio.posts = 0
         self.upstream = Upstream(free_port())
@@ -314,6 +327,24 @@ class ProxyTest(unittest.TestCase):
         # boot 0.5 s plus the 0.5 s window, well before the first event at 2 s
         self.assertLess(headers_after, 1.6)
         self.assertEqual(body, b'data: {"stream": true}\n\ndata: [DONE]\n\n')
+        self.assertEqual(FakeLmStudio.posts, 1)
+
+    def test_after_a_wake_no_models_loaded_is_retried(self):
+        FakeLmStudio.no_models_next = 2
+        base = self.start_proxy()
+        status, _, body = self.post(base, {'model': 'qwen/qwen3.8-27b'})
+        self.assertEqual(status, 200)
+        self.assertIn(b'qwen/qwen3.8-27b', body)
+        self.assertEqual(FakeLmStudio.posts, 3)
+
+    def test_without_a_wake_no_models_loaded_reaches_the_client(self):
+        self.upstream.start()
+        FakeLmStudio.no_models_next = 1
+        base = self.start_proxy()
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post(base, {'model': 'qwen/qwen3.8-27b'})
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(caught.exception.read(), NO_MODELS)
         self.assertEqual(FakeLmStudio.posts, 1)
 
 

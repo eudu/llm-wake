@@ -4,8 +4,9 @@
 Clients (coding agents, scripts, cron jobs) talk to this proxy instead of the PC. A request goes through at once
 while the PC answers; otherwise the proxy sends a magic packet (again every few seconds: a packet that arrives while the
 PC is still shutting down is lost), holds the request until the model list answers and forwards it. Right after a
-wake the server may still fail while it loads the model, so for --retry-window seconds a 5xx, a dropped connection or
-a stream that opens with an error about an unloaded model (LM Studio unloads a model whose idle TTL ran out during
+wake the server may still fail while it loads the model, so for --retry-window seconds a 5xx, a dropped connection, a
+400 "No models loaded" (LM Studio in the first second of its server after a boot) or a stream that opens with an error
+about an unloaded model (LM Studio unloads a model whose idle TTL ran out during
 the sleep right as the PC wakes) is retried: nothing has reached the client yet. A server that was up all along gets
 no retries. Responses are streamed, so SSE completions arrive as
 they are generated. Only a request that uses the model (POST and the like) wakes the PC: GET is how clients read the
@@ -241,7 +242,10 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
                 response, error = None, caught
             failed = error is not None or response.status >= 500
-            first = None
+            first = held = None
+            if not failed and waker.just_woken() and response.status == 400:
+                held = response.read()
+                failed = b'No models loaded' in held
             if not failed and waker.just_woken() and 'event-stream' in (response.getheader('Content-Type') or ''):
                 first = FirstChunk(response, waker.retry_until - time.monotonic())
                 failed = first.unloaded()
@@ -269,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             if self.command == 'HEAD':
+                return
+            if held is not None:
+                self.wfile.write(held)
                 return
             if first is not None and (chunk := first.get()):
                 self.wfile.write(chunk)

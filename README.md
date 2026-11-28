@@ -28,7 +28,8 @@ Wake-on-LAN alone is not enough for an LLM server:
 - **Requests that use the model** (`POST` and every other method except `GET` and `HEAD`): if the upstream answers
   `GET /v1/models`, the request goes through at once. Otherwise llm-wake sends a magic packet, repeats it every
   `--resend` seconds, waits up to `--wake-timeout` seconds for `/v1/models` to answer and forwards the request at
-  once. For `--retry-window` seconds after a wake a `5xx`, a dropped connection or a stream that opens with an error
+  once. For `--retry-window` seconds after a wake a `5xx`, a dropped connection, LM Studio's `400` "No models loaded" (its first
+  second after a boot) or a stream that opens with an error
   about an unloaded model is retried every few seconds: nothing has reached the client yet, and the server is most
   likely still loading the model. LM Studio unloads a model whose idle TTL ran out during the sleep a few seconds
   after the PC wakes, right under the request that woke it, and answers `200` with `event: error`. The wait for the
