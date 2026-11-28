@@ -46,6 +46,23 @@ Wake-on-LAN alone is not enough for an LLM server:
   streamed back chunk by chunk. llm-wake does not parse the OpenAI API, so any HTTP server works; the PC counts as up
   when `GET /v1/models` returns `200` (LM Studio, Ollama and llama.cpp `llama-server` all serve it).
 
+## Smart plug: power cycle a hung PC
+
+If the PC is powered through a [Shelly](https://www.shelly.com) Gen2+ plug, `--plug http://<plug-ip>` lets llm-wake
+restart it when it hangs or does not wake. Every minute it checks whether the PC answers (the model
+server, or `--alive-port`, e.g. 22, so a closed model app does not look like a hang) and reads the plug's power draw:
+
+- **Hung:** no answer for `--hang-after` seconds while the PC draws more than `--hang-watts`. Asleep or switched off a
+  PC draws a few watts, so it is not mistaken for a hang.
+- **Does not wake:** a request has sent magic packets for `--wake-cycle-after` seconds and the PC still draws less than
+  `--hang-watts`. After a power cut many network cards ignore magic packets until the OS boots once.
+
+Either way the plug switches off for 10 seconds and back on by itself (`Switch.Set` with `toggle_after`, so
+it comes back even if llm-wake dies meanwhile), at most once per `--cycle-min-interval`. Set the BIOS to power on when
+AC power comes back, or the PC stays off after the cycle. A plug password goes in `LLM_WAKE_PLUG_PASSWORD` (HTTP digest
+with SHA-256, implemented here because urllib has it only from Python 3.14). `/llm-wake/health` shows the last power
+reading, how long the PC has not answered and the last power cycle.
+
 ## Requirements
 
 - Python 3.8 or newer on the proxy machine (tested on 3.13 and 3.14).
@@ -85,6 +102,12 @@ curl -H "Authorization: Bearer $(cat /etc/llm-wake/api-key)" http://<proxy>:1234
 | `--retry-window` | `60` | seconds after a wake in which a `5xx`, a dropped connection or an unloaded model is retried |
 | `--resend` | `15` | seconds between magic packets while waiting |
 | `--cache-dir` | none | where copies of `GET` answers are kept; without it a `GET` to a sleeping PC gets `503` |
+| `--plug` | none | Shelly Gen2+ plug the PC is powered through; enables power cycling (see above) |
+| `--alive-port` | none | another TCP port of the PC that shows it runs while the model server is down |
+| `--hang-watts` | `20` | draw above which a PC that does not answer counts as hung |
+| `--hang-after` | `600` | seconds without an answer before a power cycle |
+| `--wake-cycle-after` | `90` | seconds of magic packets before a PC that stays off is power cycled |
+| `--cycle-min-interval` | `3600` | seconds between two power cycles |
 
 ### systemd
 
@@ -135,7 +158,7 @@ Other ways to wake a machine on demand, as of November 2026:
 | Repeats the magic packet | every 15 s while waiting | one burst before the wait (count configurable) | at most once per 10 minutes per host | not described in its README |
 | Requests that do not wake | all `GET`/`HEAD`, answered from a cache | none | none (any request that fails with an error) | `/api/events` only |
 | Authentication | optional API key | none on the dashboard API (v0.2.14); shutdown requests to the client are authenticated | whatever Caddy is configured with | llama-swap's own `apiKeys` |
-| Extra features | none | dashboard, auto shutdown after inactivity, network discovery | everything Caddy does (TLS, auth) | model swapping in llama-swap |
+| Extra features | power cycle a hung PC through a Shelly plug | dashboard, auto shutdown after inactivity, network discovery | everything Caddy does (TLS, auth) | model swapping in llama-swap |
 | Setup | `python3 llm_wake.py ...` | installer, Docker or Homebrew | build Caddy with `xcaddy` | `go build` |
 
 Pick something else when: you want a dashboard and automatic shutdown (Wakezilla); you already run Caddy and need TLS

@@ -5,14 +5,17 @@ Run: python3 -m unittest discover -s tests
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
+import re
 import socket
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -309,6 +312,194 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(body, b'data: {"stream": true}\n\ndata: [DONE]\n\n')
         self.assertEqual(FakeLmStudio.posts, 1)
 
+
+REALM = 'shellyplugsg3-000000000000'
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class FakePlug(BaseHTTPRequestHandler):
+    """/rpc/Switch.GetStatus and /rpc/Switch.Set of a Shelly Gen2+ plug; HTTP digest (SHA-256) when a password is set."""
+
+    def log_message(self, *args):
+        pass
+
+    def authorized(self):
+        state = self.server.state
+        if not state['password']:
+            return True
+        header = self.headers.get('Authorization') or ''
+        fields = dict(re.findall(r'(\w+)="?([^",]+)"?', header))
+        if not header.startswith('Digest ') or fields.get('nonce') != state['nonce']:
+            return False
+        ha1 = sha256(f"admin:{REALM}:{state['password']}")
+        ha2 = sha256(f"GET:{fields.get('uri')}")
+        expected = sha256(f"{ha1}:{fields['nonce']}:{fields.get('nc')}:{fields.get('cnonce')}:auth:{ha2}")
+        return fields.get('response') == expected
+
+    def do_GET(self):
+        state = self.server.state
+        if not self.authorized():
+            self.send_response(401)
+            self.send_header('WWW-Authenticate',
+                             f'Digest qop="auth", realm="{REALM}", nonce="{state["nonce"]}", algorithm=SHA-256')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        url = urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        if url.path == '/rpc/Switch.GetStatus':
+            body = {'id': 0, 'output': state['on'], 'apower': state['watts']}
+        elif url.path == '/rpc/Switch.Set':
+            state['sets'].append(query)
+            body = {'was_on': state['on']}
+            if query.get('on') == 'false' and state['on_cycle']:
+                state['on_cycle']()
+        else:
+            self.send_error(404)
+            return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def start_plug(test, watts, password=None, on_cycle=None):
+    server = ThreadingHTTPServer(('127.0.0.1', 0), FakePlug)
+    server.state = {'watts': watts, 'on': True, 'sets': [], 'password': password, 'nonce': '1234abcd',
+                    'on_cycle': on_cycle}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return server, f'http://127.0.0.1:{server.server_address[1]}'
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class PlugTest(unittest.TestCase):
+    def test_reads_power_and_cycles_with_a_digest_password(self):
+        server, url = start_plug(self, watts=57.3, password='secret')
+        plug = llm_wake.Plug(url, password='secret')
+        self.assertEqual(plug.power(), 57.3)
+        plug.cycle(10)
+        self.assertEqual(server.state['sets'], [{'id': '0', 'on': 'false', 'toggle_after': '10'}])
+
+    def test_a_wrong_password_is_an_error(self):
+        _, url = start_plug(self, watts=57.3, password='secret')
+        with self.assertRaises(OSError):
+            llm_wake.Plug(url, password='wrong').power()
+
+
+class WatchdogTest(unittest.TestCase):
+    def make(self, watts, alive, **kwargs):
+        self.server, url = start_plug(self, watts=watts)
+        self.clock = Clock()
+        options = dict(hang_watts=20, hang_after=600, wake_cycle_after=120, min_interval=3600)
+        options.update(kwargs)
+        return llm_wake.Watchdog(llm_wake.Plug(url), alive=lambda: alive, clock=self.clock, **options)
+
+    def test_a_hung_pc_is_power_cycled_once(self):
+        dog = self.make(watts=95.0, alive=False)
+        dog.tick()
+        self.clock.now += 599
+        dog.tick()
+        self.assertEqual(self.server.state['sets'], [])
+        self.clock.now += 2
+        dog.tick()
+        self.assertEqual(self.server.state['sets'], [{'id': '0', 'on': 'false', 'toggle_after': '10'}])
+        # still hung right after: no second cycle within the minimum interval
+        self.clock.now += 700
+        dog.tick()
+        self.clock.now += 700
+        dog.tick()
+        self.assertEqual(len(self.server.state['sets']), 1)
+
+    def test_a_sleeping_or_switched_off_pc_is_left_alone(self):
+        dog = self.make(watts=2.1, alive=False)
+        for _ in range(5):
+            dog.tick()
+            self.clock.now += 600
+        self.assertEqual(self.server.state['sets'], [])
+
+    def test_a_pc_that_answers_is_left_alone(self):
+        dog = self.make(watts=400.0, alive=True)
+        for _ in range(5):
+            dog.tick()
+            self.clock.now += 600
+        self.assertEqual(self.server.state['sets'], [])
+
+    def test_a_short_outage_is_forgotten_once_the_pc_answers(self):
+        alive = {'value': False}
+        self.server, url = start_plug(self, watts=95.0)
+        clock = Clock()
+        dog = llm_wake.Watchdog(llm_wake.Plug(url), alive=lambda: alive['value'], clock=clock, hang_watts=20,
+                                hang_after=600, wake_cycle_after=120, min_interval=3600)
+        dog.tick()
+        clock.now += 500
+        alive['value'] = True
+        dog.tick()
+        alive['value'] = False
+        clock.now += 300
+        dog.tick()
+        self.assertEqual(self.server.state['sets'], [])
+
+    def test_a_pc_that_does_not_wake_is_power_cycled(self):
+        # after a power cut the card ignores magic packets until Windows boots once; a power cycle boots it (AC back on)
+        dog = self.make(watts=1.6, alive=False)
+        self.assertFalse(dog.wake_failed(waited=60))
+        self.assertTrue(dog.wake_failed(waited=121))
+        self.assertEqual(len(self.server.state['sets']), 1)
+
+    def test_a_running_pc_that_does_not_answer_a_wake_is_not_cycled_early(self):
+        # it draws power, so it is busy booting or hung: the hang rule decides, not the wake
+        dog = self.make(watts=95.0, alive=False)
+        self.assertFalse(dog.wake_failed(waited=200))
+        self.assertEqual(self.server.state['sets'], [])
+
+    def test_a_plug_that_does_not_answer_never_cycles(self):
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        dog = llm_wake.Watchdog(llm_wake.Plug(f'http://127.0.0.1:{port}', timeout=0.5), alive=lambda: False,
+                                clock=Clock(), hang_watts=20, hang_after=0, wake_cycle_after=90, min_interval=3600)
+        dog.tick()
+        dog.tick()
+        self.assertIsNone(dog.status()['watts'])
+
+
+class ProxyWithPlugTest(unittest.TestCase):
+    def test_a_pc_that_ignores_magic_packets_is_power_cycled_and_the_request_goes_through(self):
+        upstream = Upstream(free_port())
+        self.addCleanup(upstream.stop)
+        # the BIOS powers the PC on when the plug gives power back
+        plug_server, plug_url = start_plug(self, watts=1.6, on_cycle=lambda: threading.Timer(0.3, upstream.start).start())
+        proxy = llm_wake.make_server(
+            ('127.0.0.1', 0), f'http://127.0.0.1:{upstream.port}', wake=lambda: None, wake_timeout=5.0, poll=0.1,
+            plug=llm_wake.Plug(plug_url), wake_cycle_after=0.5,
+        )
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        base = f'http://127.0.0.1:{proxy.server_address[1]}'
+        request = urllib.request.Request(base + '/v1/chat/completions', data=b'{"model": "m"}',
+                                         headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(len(plug_server.state['sets']), 1)
+        with urllib.request.urlopen(base + '/llm-wake/health', timeout=20) as response:
+            health = json.load(response)
+        self.assertEqual(health['plug']['watts'], 1.6)
+        self.assertIn('no wake', health['plug']['last_cycle_reason'])
 
 if __name__ == '__main__':
     unittest.main()
