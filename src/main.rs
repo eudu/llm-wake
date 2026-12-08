@@ -1,6 +1,6 @@
 //! Wake-on-LAN proxy in front of a local LLM server (LM Studio, Ollama, llama.cpp, any HTTP API) on a PC that sleeps.
 //!
-//! The same proxy as llm_wake.py, standard library only; see the README for how it works.
+//! Standard library only; see the README for how it works.
 //! https://github.com/eudu/llm-wake
 mod http;
 mod plug;

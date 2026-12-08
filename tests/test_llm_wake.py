@@ -1,16 +1,17 @@
-"""Tests of llm_wake.py: the proxy is started against a fake LM Studio on 127.0.0.1, and "waking" starts that server.
+"""Tests of llm-wake: cargo builds it, it is started against a fake LM Studio on 127.0.0.1, its magic packet goes to a
+UDP socket of the test, and that socket "wakes" the fake. The Rust unit tests (the plug watchdog) run through cargo test.
 
 Run: python3 -m unittest discover -s tests
 """
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import socket
-import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -19,13 +20,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[1]
-# llm_wake.py imports plug.py from its own directory
-sys.path.insert(0, str(ROOT))
-SPEC = importlib.util.spec_from_file_location('llm_wake', ROOT / 'llm_wake.py')
-llm_wake = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(llm_wake)
-import plug  # noqa: E402
+CRATE = Path(__file__).resolve().parents[1]
+TARGET = CRATE / 'target'
+BINARY = TARGET / 'release' / 'llm-wake'
+MAC = '00:11:22:33:44:55'
+
+
+def cargo(*args):
+    return subprocess.run(['cargo', *args, '--release', '--manifest-path', str(CRATE / 'Cargo.toml'),
+                           '--target-dir', str(TARGET)], capture_output=True, text=True, timeout=600)
+
+
+def setUpModule():
+    built = cargo('build')
+    if built.returncode:
+        raise RuntimeError(f'cargo build failed:\n{built.stderr}')
+
 
 # what LM Studio 0.4.24 streams when the model is unloaded under a running completion (seen 2026-11-24)
 UNLOADED = (b'event: error\ndata: {"error":{"message":"Model is unloaded."},"message":"Model is unloaded."}\n\n')
@@ -118,6 +128,57 @@ class Upstream:
             self.server = None
 
 
+class WakeListener:
+    """The PC's network card: every magic packet for MAC calls wake()."""
+
+    def __init__(self, wake):
+        self.wake, self.packets = wake, []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self.running = True
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while self.running:
+            try:
+                packet, _ = self.sock.recvfrom(1024)
+            except OSError:
+                continue
+            self.packets.append(packet)
+            if packet == b'\xff' * 6 + bytes.fromhex(MAC.replace(':', '')) * 16:
+                self.wake()
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+
+def start_binary(test, upstream_url, wake, env=None, **options):
+    listener = WakeListener(wake)
+    test.addCleanup(listener.stop)
+    port = free_port()
+    argv = [str(BINARY), '--listen', f'127.0.0.1:{port}', '--upstream', upstream_url, '--mac', MAC,
+            '--broadcast', f'127.0.0.1:{listener.port}']
+    for name, value in options.items():
+        if value is not None:
+            argv += ['--' + name.replace('_', '-'), str(value)]
+    process = subprocess.Popen(argv, env={**os.environ, **(env or {})}, stderr=subprocess.DEVNULL)
+    test.addCleanup(process.wait)
+    test.addCleanup(process.kill)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            socket.create_connection(('127.0.0.1', port), timeout=0.2).close()
+            break
+        except OSError:
+            if time.monotonic() > deadline or process.poll() is not None:
+                raise
+            time.sleep(0.02)
+    return f'http://127.0.0.1:{port}', listener
+
+
 class ProxyTest(unittest.TestCase):
     def setUp(self):
         FakeLmStudio.fail_next = 0
@@ -136,22 +197,13 @@ class ProxyTest(unittest.TestCase):
             # the PC boots for a while before the server answers
             threading.Timer(0.5, self.upstream.start).start()
 
-        proxy = llm_wake.make_server(
-            ('127.0.0.1', 0),
-            f'http://127.0.0.1:{self.upstream.port}',
-            wake=wake or default_wake,
-            wake_timeout=wake_timeout,
-            grace=grace,
-            poll=0.1,
-            resend=resend,
-            cache_dir=self.cache,
-            api_key=api_key,
+        url, self.listener = start_binary(
+            self, f'http://127.0.0.1:{self.upstream.port}', wake or default_wake,
+            env={'LLM_WAKE_API_KEY': api_key or ''},
+            wake_timeout=wake_timeout, grace=grace, poll=0.1, resend=resend, cache_dir=self.cache,
             retry_window=retry_window,
         )
-        threading.Thread(target=proxy.serve_forever, daemon=True).start()
-        self.addCleanup(proxy.server_close)
-        self.addCleanup(proxy.shutdown)
-        return f'http://127.0.0.1:{proxy.server_address[1]}'
+        return url
 
     def post(self, base, payload, headers=None):
         request = urllib.request.Request(
@@ -170,10 +222,18 @@ class ProxyTest(unittest.TestCase):
             return error.code, error.read()
 
     def test_magic_packet_is_six_ff_and_sixteen_macs(self):
-        packet = llm_wake.magic_packet('00:11:22:33:44:55')
+        url = self.start_proxy(wake=lambda: self.wakes.append(time.monotonic()), wake_timeout=0.3)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.post(url, {})
+        packet = self.listener.packets[0]
         self.assertEqual(len(packet), 102)
         self.assertEqual(packet[:6], b'\xff' * 6)
         self.assertEqual(packet[6:], bytes.fromhex('001122334455') * 16)
+
+    def test_refuses_a_bad_mac_at_start(self):
+        result = subprocess.run([str(BINARY), '--upstream', 'http://127.0.0.1:1', '--mac', '00:11'],
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_forwards_a_streamed_completion_when_the_pc_is_up(self):
         self.upstream.start()
@@ -413,128 +473,56 @@ def start_plug(test, watts, password=None, on_cycle=None):
     return server, f'http://127.0.0.1:{server.server_address[1]}'
 
 
-class Clock:
-    def __init__(self):
-        self.now = 1000.0
-
-    def __call__(self):
-        return self.now
-
-
-class PlugTest(unittest.TestCase):
-    def test_reads_power_and_cycles_with_a_digest_password(self):
-        server, url = start_plug(self, watts=57.3, password='secret')
-        device = plug.Plug(url, password='secret')
-        self.assertEqual(device.power(), 57.3)
-        device.cycle(10)
-        self.assertEqual(server.state['sets'], [{'id': '0', 'on': 'false', 'toggle_after': '10'}])
-
-    def test_a_wrong_password_is_an_error(self):
-        _, url = start_plug(self, watts=57.3, password='secret')
-        with self.assertRaises(OSError):
-            plug.Plug(url, password='wrong').power()
-
-
-class WatchdogTest(unittest.TestCase):
-    def make(self, watts, alive, **kwargs):
-        self.server, url = start_plug(self, watts=watts)
-        self.clock = Clock()
-        options = dict(hang_watts=20, hang_after=600, wake_cycle_after=120, min_interval=3600)
-        options.update(kwargs)
-        return plug.Watchdog(plug.Plug(url), alive=lambda: alive, clock=self.clock, **options)
-
-    def test_a_hung_pc_is_power_cycled_once(self):
-        dog = self.make(watts=95.0, alive=False)
-        dog.tick()
-        self.clock.now += 599
-        dog.tick()
-        self.assertEqual(self.server.state['sets'], [])
-        self.clock.now += 2
-        dog.tick()
-        self.assertEqual(self.server.state['sets'], [{'id': '0', 'on': 'false', 'toggle_after': '10'}])
-        # still hung right after: no second cycle within the minimum interval
-        self.clock.now += 700
-        dog.tick()
-        self.clock.now += 700
-        dog.tick()
-        self.assertEqual(len(self.server.state['sets']), 1)
-
-    def test_a_sleeping_or_switched_off_pc_is_left_alone(self):
-        dog = self.make(watts=2.1, alive=False)
-        for _ in range(5):
-            dog.tick()
-            self.clock.now += 600
-        self.assertEqual(self.server.state['sets'], [])
-
-    def test_a_pc_that_answers_is_left_alone(self):
-        dog = self.make(watts=400.0, alive=True)
-        for _ in range(5):
-            dog.tick()
-            self.clock.now += 600
-        self.assertEqual(self.server.state['sets'], [])
-
-    def test_a_short_outage_is_forgotten_once_the_pc_answers(self):
-        alive = {'value': False}
-        self.server, url = start_plug(self, watts=95.0)
-        clock = Clock()
-        dog = plug.Watchdog(plug.Plug(url), alive=lambda: alive['value'], clock=clock, hang_watts=20,
-                                hang_after=600, wake_cycle_after=120, min_interval=3600)
-        dog.tick()
-        clock.now += 500
-        alive['value'] = True
-        dog.tick()
-        alive['value'] = False
-        clock.now += 300
-        dog.tick()
-        self.assertEqual(self.server.state['sets'], [])
-
-    def test_a_pc_that_does_not_wake_is_power_cycled(self):
-        # after a power cut the card ignores magic packets until Windows boots once; a power cycle boots it (AC back on)
-        dog = self.make(watts=1.6, alive=False)
-        self.assertFalse(dog.wake_failed(waited=60))
-        self.assertTrue(dog.wake_failed(waited=121))
-        self.assertEqual(len(self.server.state['sets']), 1)
-
-    def test_a_running_pc_that_does_not_answer_a_wake_is_not_cycled_early(self):
-        # it draws power, so it is busy booting or hung: the hang rule decides, not the wake
-        dog = self.make(watts=95.0, alive=False)
-        self.assertFalse(dog.wake_failed(waited=200))
-        self.assertEqual(self.server.state['sets'], [])
-
-    def test_a_plug_that_does_not_answer_never_cycles(self):
-        with socket.socket() as s:
-            s.bind(('127.0.0.1', 0))
-            port = s.getsockname()[1]
-        dog = plug.Watchdog(plug.Plug(f'http://127.0.0.1:{port}', timeout=0.5), alive=lambda: False,
-                                clock=Clock(), hang_watts=20, hang_after=0, wake_cycle_after=90, min_interval=3600)
-        dog.tick()
-        dog.tick()
-        self.assertIsNone(dog.status()['watts'])
-
-
 class ProxyWithPlugTest(unittest.TestCase):
-    def test_a_pc_that_ignores_magic_packets_is_power_cycled_and_the_request_goes_through(self):
+    def start(self, password=None, plug_password=None, wake_timeout=5.0):
         upstream = Upstream(free_port())
         self.addCleanup(upstream.stop)
         # the BIOS powers the PC on when the plug gives power back
-        plug_server, plug_url = start_plug(self, watts=1.6, on_cycle=lambda: threading.Timer(0.3, upstream.start).start())
-        proxy = llm_wake.make_server(
-            ('127.0.0.1', 0), f'http://127.0.0.1:{upstream.port}', wake=lambda: None, wake_timeout=5.0, poll=0.1,
-            plug=plug.Plug(plug_url), wake_cycle_after=0.5,
-        )
-        threading.Thread(target=proxy.serve_forever, daemon=True).start()
-        self.addCleanup(proxy.server_close)
-        self.addCleanup(proxy.shutdown)
-        base = f'http://127.0.0.1:{proxy.server_address[1]}'
-        request = urllib.request.Request(base + '/v1/chat/completions', data=b'{"model": "m"}',
+        plug_server, plug_url = start_plug(self, watts=1.6, password=password,
+                                                on_cycle=lambda: threading.Timer(0.3, upstream.start).start())
+        url, _ = start_binary(self, f'http://127.0.0.1:{upstream.port}', lambda: None,
+                              env={'LLM_WAKE_PLUG_PASSWORD': plug_password or ''},
+                              wake_timeout=wake_timeout, poll=0.1, plug=plug_url, wake_cycle_after=0.5,
+                              cache_dir=tempfile.mkdtemp())
+        return plug_server, url
+
+    def post(self, url):
+        request = urllib.request.Request(url + '/v1/chat/completions', data=b'{"model": "m"}',
                                          headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(request, timeout=20) as response:
-            self.assertEqual(response.status, 200)
-        self.assertEqual(len(plug_server.state['sets']), 1)
-        with urllib.request.urlopen(base + '/llm-wake/health', timeout=20) as response:
-            health = json.load(response)
+            return response.status
+
+    def health(self, url):
+        with urllib.request.urlopen(url + '/llm-wake/health', timeout=20) as response:
+            return json.load(response)
+
+    def test_a_pc_that_ignores_magic_packets_is_power_cycled_and_the_request_goes_through(self):
+        plug_server, url = self.start()
+        self.assertEqual(self.post(url), 200)
+        self.assertEqual(plug_server.state['sets'], [{'id': '0', 'on': 'false', 'toggle_after': '10'}])
+        health = self.health(url)
         self.assertEqual(health['plug']['watts'], 1.6)
         self.assertIn('no wake', health['plug']['last_cycle_reason'])
+
+    def test_the_plug_password_goes_as_sha256_digest(self):
+        plug_server, url = self.start(password='secret', plug_password='secret')
+        self.assertEqual(self.post(url), 200)
+        self.assertEqual(len(plug_server.state['sets']), 1)
+
+    def test_a_wrong_plug_password_never_cycles(self):
+        plug_server, url = self.start(password='secret', plug_password='wrong', wake_timeout=1.0)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post(url)
+        self.assertEqual(caught.exception.code, 504)
+        self.assertEqual(plug_server.state['sets'], [])
+        self.assertIsNone(self.health(url)['plug']['watts'])
+
+
+class RustUnitTest(unittest.TestCase):
+    def test_cargo_test_passes(self):
+        result = cargo('test')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
